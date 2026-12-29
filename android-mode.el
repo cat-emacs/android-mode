@@ -1,12 +1,12 @@
 ;;; android-mode.el --- Minor mode for Android application development -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2009-2018 R.W van 't Veer
-;; Copyright (C) 2025 Gemini (Code optimizations and warning fixes)
+;; Copyright (C) 2025-2026 Cat Emacs
 
 ;; Author: R.W. van 't Veer
 ;; Created: 20 Feb 2009
 ;; Keywords: tools processes
-;; Version: 0.7.0
+;; Version: 0.8.0
 ;; Package-Requires: ((emacs "28.1") (transient "0.3.0") (android-project "0.1.0") (adb "0.1.0"))
 ;; URL: https://github.com/cat-emacs/android-mode
 
@@ -27,10 +27,12 @@
 
 ;;; Commentary:
 
-;; Provides support for running Android SDK subprocesses like the
-;; emulator, build and install tasks.  When loaded `dired-mode' and
-;; `find-file' hooks are added to automatically enable `android-mode'
-;; when opening a file or directory in an android project.
+;; Provides support for Android project workflows: selecting Gradle
+;; modules and variants, building, installing, testing, running apps,
+;; and inspecting project metadata.  Supports switching between Google's
+;; `android' CLI (with delta install) and direct Gradle + adb workflows.
+;; When loaded, `dired-mode' and `find-file' hooks are added to
+;; automatically enable `android-mode' inside an Android project.
 
 ;;; Code:
 
@@ -41,15 +43,12 @@
 (require 'seq)
 (require 'subr-x)
 
+(declare-function android-cli-executable "android-cli" ())
+
 (defgroup android nil
   "A minor mode for Android application development."
   :prefix "android-mode-"
   :group 'applications)
-
-(defcustom android-mode-avd ""
-  "Default AVD to use."
-  :type 'string
-  :group 'android)
 
 (defcustom android-mode-sdk-dir nil
   "Set to the directory containing the Android SDK.
@@ -67,6 +66,22 @@ available."
 (defcustom android-mode-sdk-tool-extensions '("" ".bat" ".exe")
   "List of possible extensions for commandline tools."
   :type '(repeat string)
+  :group 'android)
+
+(defcustom android-mode-workflow-backend 'auto
+  "Backend used for `android-build', `android-install', and `android-run'.
+When set to `auto', prefer `android-cli' when available and fall back to
+Gradle + adb.
+When set to `android-cli', always invoke Google's `android' CLI.
+When set to `gradle', always use `./gradlew' and `adb'."
+  :type '(choice (const :tag "Auto (prefer android-cli)" auto)
+                 (const :tag "Android CLI (android)" android-cli)
+                 (const :tag "Gradle + adb" gradle))
+  :group 'android)
+
+(defcustom android-mode-cli-program "android"
+  "Executable name or path for Google's Android CLI (`android')."
+  :type 'string
   :group 'android)
 
 (defun android--log (format-string &rest args)
@@ -118,6 +133,55 @@ Searches in `android-mode-sdk-tool-subdirs` for the executable."
                      #'file-directory-p
                      (directory-files cmdline-tools t "^[^.]" t))))))
     (delete-dups (append android-mode-sdk-tool-subdirs versioned))))
+
+(defun android--cli-executable ()
+  "Return the resolved Android CLI executable path, or nil when unavailable."
+  (or (and (fboundp 'android-cli-executable)
+           (ignore-errors (android-cli-executable)))
+      (and (stringp android-mode-cli-program)
+           (not (string-empty-p android-mode-cli-program))
+           (executable-find android-mode-cli-program))
+      (ignore-errors (android-tool-path "android"))))
+
+(defun android--effective-workflow-backend ()
+  "Return active workflow backend (`android-cli' or `gradle')."
+  (pcase android-mode-workflow-backend
+    ('android-cli 'android-cli)
+    ('gradle 'gradle)
+    (_ (if (android--cli-executable) 'android-cli 'gradle))))
+
+(defun android--use-cli-workflow-p ()
+  "Return non-nil when project workflows should use `android-cli'."
+  (eq (android--effective-workflow-backend) 'android-cli))
+
+(defun android--cli-command (&rest args)
+  "Build an Android CLI shell command list with ARGS."
+  (let ((program (or (android--cli-executable)
+                     (error "Can't find Android CLI executable: %s"
+                            android-mode-cli-program)))
+        (sdk-dir (ignore-errors (android-local-sdk-dir)))
+        (env-sdk (getenv "ANDROID_HOME")))
+    (cons program
+          (append (when (and sdk-dir
+                             (not (string-empty-p sdk-dir))
+                             (not (equal sdk-dir env-sdk)))
+                    (list (format "--sdk=%s" sdk-dir)))
+                  args))))
+
+(defun android--cli-target-ref (module variant)
+  "Return an Android CLI Gradle target reference for MODULE and VARIANT."
+  (let ((module-path (if (string-prefix-p ":" module)
+                         module
+                       (concat ":" module))))
+    (format "%s@%s" module-path variant)))
+
+(defun android--compile-command (command)
+  "Run COMMAND argument list via `compile' in the project root."
+  (let ((shell-cmd (mapconcat #'shell-quote-argument command " ")))
+    (android-in-directory
+     (android-root)
+     (android--log "running in %s: %s" default-directory shell-cmd)
+     (compile shell-cmd))))
 
 (defun android-current-buffer-class-name ()
   "Try to determine the fully qualified class name defined in the current buffer."
@@ -271,6 +335,22 @@ Uses aapt2 to find the launchable activity from the built APK."
 
 ;; --- Commands ---
 
+(defun android-select-workflow-backend (backend)
+  "Switch `android-mode-workflow-backend' to BACKEND."
+  (interactive
+   (list (intern
+          (completing-read
+           (format "Android workflow backend (current %s): "
+                   android-mode-workflow-backend)
+           '("auto" "android-cli" "gradle")
+           nil t))))
+  (unless (memq backend '(auto android-cli gradle))
+    (user-error "Unsupported workflow backend: %s" backend))
+  (setq android-mode-workflow-backend backend)
+  (message "Android workflow backend set to %s (active: %s)"
+           android-mode-workflow-backend
+           (android--effective-workflow-backend)))
+
 (defun android--log-variants (variants)
   "Log Android project VARIANTS."
   (if variants
@@ -306,6 +386,26 @@ Uses aapt2 to find the launchable activity from the built APK."
      (if error-data
          (android--log "project model refresh failed: %s" error-data)
        (android--log "refreshed %d flavors" (length data))))))
+
+(defun android-describe ()
+  "Run `android describe' for the current project and display its metadata."
+  (interactive)
+  (let* ((root (expand-file-name (android-root)))
+         (cmd (android--cli-command "describe" (format "--project_dir=%s" root))))
+    (with-temp-buffer
+      (let ((status (apply #'call-process (car cmd) nil (current-buffer) nil (cdr cmd)))
+            (output (string-replace "\r" ""
+                                    (string-replace "\r\n" "\n" (buffer-string)))))
+        (if (zerop status)
+            (let ((buf (get-buffer-create "*android-describe*")))
+              (with-current-buffer buf
+                (let ((inhibit-read-only t))
+                  (erase-buffer)
+                  (insert output))
+                (goto-char (point-min))
+                (special-mode))
+              (pop-to-buffer buf))
+          (error "Unable to describe project:\n%s" output))))))
 
 (defun android-gradle (tasks-or-goals)
   "Run gradle TASKS-OR-GOALS in the project root directory."
@@ -364,6 +464,30 @@ With prefix argument PROMPT, select module and variant again."
   (interactive)
   (android--log "clean task")
   (android-gradle "clean"))
+
+(defun android-build (&optional prompt)
+  "Build the current project selection using the active workflow backend.
+With prefix argument PROMPT, select module and variant again."
+  (interactive "P")
+  (if (android--use-cli-workflow-p)
+      (let* ((target (android--select-target prompt))
+             (ref (android--cli-target-ref (car target) (cdr target))))
+        (android--compile-command (android--cli-command "build" ref)))
+    (android-gradle-build prompt)))
+
+(defun android-install (&optional prompt)
+  "Install the current project selection using the active workflow backend.
+Under `android-cli', this uses incremental delta install.
+With prefix argument PROMPT, select module and variant again."
+  (interactive "P")
+  (if (android--use-cli-workflow-p)
+      (let* ((target (android--select-target prompt))
+             (device (adb-read-device))
+             (ref (android--cli-target-ref (car target) (cdr target))))
+        (android--compile-command
+         (android--cli-command
+          "install" (format "--device=%s" device) ref)))
+    (android-gradle-install prompt)))
 
 (defun android--install-apk (device apk &optional callback)
   "Install APK on DEVICE asynchronously.
@@ -444,32 +568,37 @@ Gradle steps chain via `compilation-finish-functions'."
         (android--compilation-chain rest))))))
 
 (defun android-run (&optional prompt)
-  "Build, install and launch the app.
-Use the current project selection, select target device, then chain:
-  gradle assemble → adb install → adb start.
-All adb steps run asynchronously without blocking Emacs.
-When only one device is connected, it is used automatically.
+  "Build, install and launch the app using the active workflow backend.
+Under `android-cli', runs `android run --device=<serial> <module>@<variant>'.
+Under `gradle', chains `gradle assemble' -> `adb install' -> `adb start'.
 With prefix argument PROMPT, select module and variant again."
   (interactive "P")
   (let* ((target (android--select-target prompt))
          (module (car target))
          (variant (cdr target))
-         (device (adb-read-device))
-         (cap-variant (android--capitalize variant))
-         (assemble-task (format ":%s:assemble%s" module cap-variant))
-         (package (plist-get (android-project-target module variant) :application-id)))
-    (unless (and package (not (string-empty-p package)))
-      (error "No applicationId for %s:%s" module variant))
-    (android--log "run module=%s variant=%s device=%s package=%s task=%s"
-                  module variant device package assemble-task)
-    (android--compilation-chain
-     (list assemble-task
-           (lambda (next)
-             (let ((apk (android--apk-path)))
-               (unless apk (error "No APK found after build"))
-               (android--install-apk device apk next)))
-           (lambda (next)
-             (android--launch-app-on-device device package next))))))
+         (device (adb-read-device)))
+    (if (android--use-cli-workflow-p)
+        (android--compile-command
+         (android--cli-command
+          "run"
+          (format "--device=%s" device)
+          (android--cli-target-ref module variant)))
+      (let* ((cap-variant (android--capitalize variant))
+             (assemble-task (format ":%s:assemble%s" module cap-variant))
+             (package (plist-get (android-project-target module variant)
+                                 :application-id)))
+        (unless (and package (not (string-empty-p package)))
+          (error "No applicationId for %s:%s" module variant))
+        (android--log "run module=%s variant=%s device=%s package=%s task=%s"
+                      module variant device package assemble-task)
+        (android--compilation-chain
+         (list assemble-task
+               (lambda (next)
+                 (let ((apk (android--apk-path)))
+                   (unless apk (error "No APK found after build"))
+                   (android--install-apk device apk next)))
+               (lambda (next)
+                 (android--launch-app-on-device device package next))))))))
 
 ;; Gradle (keep simple macro for custom tasks)
 (defmacro android-defun-gradle-task (task)
@@ -481,32 +610,29 @@ With prefix argument PROMPT, select module and variant again."
      (interactive)
      (android-gradle ,task)))
 
-(autoload 'android-avd-start "android-mode-avd"
-  "Launch an Android emulator." t)
-(autoload 'android-avd-install-system-image "android-mode-avd"
-  "Download and install an Android system image." t)
-(autoload 'android-avd-select-backend "android-mode-avd"
-  "Switch `android-avd-backend' to BACKEND." t)
-(autoload 'android-avd "android-mode-avd"
+(autoload 'android-cli "android-cli"
+  "Top-level Transient menu for Google's Android CLI." t)
+(autoload 'android-cli-avd "android-cli-avd"
   "Create and manage Android Virtual Devices." t)
+(autoload 'android-cli-avd-start "android-cli-avd"
+  "Launch an Android emulator." t)
 (autoload 'scrcpy-start "scrcpy"
   "Start scrcpy with the current transient arguments." t)
 (autoload 'scrcpy "scrcpy"
   "Configure, start, and manage scrcpy (requires scrcpy)." t)
-(define-obsolete-function-alias
-  'android-start-emulator #'android-avd-start "0.8.0")
 
 (defconst android-mode-keys
   '(("a" . android-start-app)
     ("r" . android-run)
     ("s" . scrcpy)
-    ("e" . android-avd-start)
+    ("e" . android-cli-avd-start)
     ("f" . android-print-flavor)
     ("R" . android-refresh-flavors)
+    ("D" . android-describe)
     ("C" . android-gradle-clean)
     ("t" . android-gradle-test)
-    ("c" . android-gradle-build)
-    ("i" . android-gradle-install)
+    ("c" . android-build)
+    ("i" . android-install)
     ("u" . android-gradle-uninstall)))
 
 (defvar android-mode-map (make-sparse-keymap)
