@@ -17,7 +17,8 @@
 
 ;; Provides a Transient interface for creating and managing Android
 ;; Virtual Devices.  This library can be used outside an Android project,
-;; provided the Android SDK location is configured through `android-mode'.
+;; provided the Android SDK location or Android CLI is configured through
+;; `android-mode'.
 
 ;;; Code:
 
@@ -27,8 +28,36 @@
 (require 'transient)
 (require 'android-mode)
 
+(defcustom android-avd-backend 'auto
+  "Backend used to manage Android Virtual Devices and system images.
+When set to `auto', prefer `android-cli' when available and fall back to
+`avdmanager' and `sdkmanager'.
+When set to `android-cli', always use the `android' CLI.
+When set to `avdmanager', use `avdmanager', `sdkmanager', and `emulator'."
+  :type '(choice (const :tag "Auto (prefer android-cli)" auto)
+                 (const :tag "Android CLI (android)" android-cli)
+                 (const :tag "Legacy SDK tools (avdmanager)" avdmanager))
+  :group 'android)
+
+(defcustom android-avd-cli-program "android"
+  "Executable name or path for the Android CLI (`android')."
+  :type 'string
+  :group 'android)
+
 (defvar android-avd--exclusive-processes nil
   "Symbols identifying emulator processes started by android-mode.")
+
+(defun android-avd--clean-output (output)
+  "Normalize carriage returns in command OUTPUT."
+  (string-replace "\r" "" (string-replace "\r\n" "\n" output)))
+
+(defun android-avd--parse-lines (output)
+  "Return distinct non-empty trimmed lines from command OUTPUT."
+  (delete-dups
+   (seq-filter
+    (lambda (line) (not (string-empty-p line)))
+    (mapcar #'string-trim
+            (split-string (android-avd--clean-output output) "\n" t)))))
 
 (defun android-avd--run-command (program &rest args)
   "Run PROGRAM with ARGS and return its exit status and output."
@@ -39,6 +68,57 @@
 (defun android-avd--run-tool (name &rest args)
   "Run SDK tool NAME with ARGS and return its exit status and output."
   (apply #'android-avd--run-command (android-tool-path name) args))
+
+(defun android-avd--run-adb (&rest args)
+  "Run adb with ARGS and return its exit status and output."
+  (or (ignore-errors (apply #'android-avd--run-tool "adb" args))
+      (if-let* ((adb (or (and (fboundp 'adb-executable)
+                              (ignore-errors (adb-executable)))
+                         (executable-find "adb"))))
+          (apply #'android-avd--run-command adb args)
+        (error "Can't find adb executable"))))
+
+(defun android-avd--cli-program ()
+  "Return the Android CLI executable path, or nil when unavailable."
+  (or (and (stringp android-avd-cli-program)
+           (not (string-empty-p android-avd-cli-program))
+           (executable-find android-avd-cli-program))
+      (ignore-errors (android-tool-path "android"))))
+
+(defun android-avd--require-cli-program ()
+  "Return the Android CLI executable path or signal an error."
+  (or (android-avd--cli-program)
+      (error "Can't find Android CLI executable: %s"
+             android-avd-cli-program)))
+
+(defun android-avd--effective-backend ()
+  "Return the active AVD backend symbol (`android-cli' or `avdmanager')."
+  (pcase android-avd-backend
+    ('android-cli 'android-cli)
+    ('avdmanager 'avdmanager)
+    (_ (if (android-avd--cli-program) 'android-cli 'avdmanager))))
+
+(defun android-avd--use-cli-p ()
+  "Return non-nil when AVD operations should use `android-cli'."
+  (eq (android-avd--effective-backend) 'android-cli))
+
+(defun android-avd--cli-sdk-args ()
+  "Return `--sdk' arguments for Android CLI when SDK differs from ANDROID_HOME."
+  (let ((sdk-dir (ignore-errors (android-local-sdk-dir)))
+        (env-sdk (getenv "ANDROID_HOME")))
+    (when (and sdk-dir
+               (not (string-empty-p sdk-dir))
+               (not (equal sdk-dir env-sdk)))
+      (list (format "--sdk=%s" sdk-dir)))))
+
+(defun android-avd--cli-command (&rest args)
+  "Build an Android CLI command list with ARGS."
+  (cons (android-avd--require-cli-program)
+        (append (android-avd--cli-sdk-args) args)))
+
+(defun android-avd--run-cli (&rest args)
+  "Run Android CLI with ARGS and return its exit status and output."
+  (apply #'android-avd--run-command (apply #'android-avd--cli-command args)))
 
 (defun android-avd--run-tool-with-input (input name &rest args)
   "Run SDK tool NAME with ARGS, sending it INPUT on standard input."
@@ -68,9 +148,45 @@
            (when (memq (process-status proc) '(exit signal))
              (setq android-avd--exclusive-processes
                    (delq (intern (process-name proc))
-                         android-avd--exclusive-processes)))))
+                         android-avd--exclusive-processes))
+             (unless (zerop (process-exit-status proc))
+               (android--log "%s exited with status %d"
+                             (process-name proc)
+                             (process-exit-status proc))))))
         (push process-symbol android-avd--exclusive-processes)
         process))))
+
+(defun android-avd--start-comint-command
+    (command buffer-name process-name success-message failure-message
+             &optional callback)
+  "Run COMMAND asynchronously in comint buffer BUFFER-NAME as PROCESS-NAME.
+Log SUCCESS-MESSAGE and invoke CALLBACK on exit 0, or display the buffer
+and log FAILURE-MESSAGE on failure."
+  (let ((buffer (get-buffer-create buffer-name)))
+    (when (get-buffer-process buffer)
+      (user-error "A command is already running in %s" buffer-name))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert "$ " (mapconcat #'shell-quote-argument command " ") "\n\n"))
+      (comint-mode))
+    (apply #'make-comint-in-buffer
+           process-name buffer (car command) nil (cdr command))
+    (let ((process (get-buffer-process buffer)))
+      (set-process-query-on-exit-flag process nil)
+      (set-process-sentinel
+       process
+       (lambda (proc _event)
+         (when (memq (process-status proc) '(exit signal))
+           (if (zerop (process-exit-status proc))
+               (progn
+                 (message "%s" success-message)
+                 (when callback
+                   (funcall callback)))
+             (pop-to-buffer (process-buffer proc))
+             (message "%s" failure-message)))))
+      (display-buffer buffer)
+      process)))
 
 (defun android-avd--normalize-system-image-package (package)
   "Return canonical semicolon-separated name for system image PACKAGE."
@@ -88,7 +204,7 @@
         section
         installed
         available)
-    (dolist (line (split-string output "\n" t))
+    (dolist (line (split-string (android-avd--clean-output output) "\n" t))
       (cond
        ((string-match-p "^[[:space:]]*installed packages:" line)
         (setq section 'installed))
@@ -126,17 +242,22 @@
                "^[[:space:]]*id:[[:space:]]*\"?\\([^\"[:space:]]+\\)\"?"
                line)
               (match-string 1 line))))
-          (split-string output "\n" t)))))
+          (split-string (android-avd--clean-output output) "\n" t)))))
 
 (defun android-avd--system-image-list-result ()
   "Return the result of listing installed and available system images."
-  (let ((android-cli (ignore-errors (android-tool-path "android"))))
-    (or (and android-cli
-             (let ((result
-                    (android-avd--run-command
-                     android-cli "sdk" "list" "--all" "system-images*")))
-               (and (zerop (car result)) result)))
-        (android-avd--run-tool "sdkmanager" "--list"))))
+  (pcase android-avd-backend
+    ('android-cli
+     (android-avd--run-cli "sdk" "list" "--all" "system-images*"))
+    ('avdmanager
+     (android-avd--run-tool "sdkmanager" "--list"))
+    (_
+     (or (and (android-avd--cli-program)
+              (let ((result
+                     (android-avd--run-cli
+                      "sdk" "list" "--all" "system-images*")))
+                (and (zerop (car result)) result)))
+         (android-avd--run-tool "sdkmanager" "--list")))))
 
 (defun android-avd--system-image-inventory ()
   "Return a plist of installed and available Android system images."
@@ -153,11 +274,20 @@
     (when (zerop status)
       (android-avd--parse-device-profiles (cdr result)))))
 
+(defun android-avd--cli-device-profiles ()
+  "Return device profile names known to Android CLI."
+  (let* ((result (android-avd--run-cli "emulator" "create" "--list-profiles"))
+         (status (car result)))
+    (when (zerop status)
+      (android-avd--parse-lines (cdr result)))))
+
 (defun android-list-avd ()
   "Return names of Android Virtual Devices installed on the local machine."
-  (let* ((result (android-avd--run-tool "emulator" "-list-avds"))
+  (let* ((result (if (android-avd--use-cli-p)
+                     (android-avd--run-cli "emulator" "list")
+                   (android-avd--run-tool "emulator" "-list-avds")))
          (status (car result))
-         (avds (split-string (cdr result) "\n" t)))
+         (avds (android-avd--parse-lines (cdr result))))
     (if (and (zerop status) avds)
         avds
       (error "No Android Virtual Devices found"))))
@@ -169,11 +299,11 @@
 
 (defun android-avd--running-emulators ()
   "Return serial numbers of running Android emulators."
-  (let* ((result (android-avd--run-tool "adb" "devices"))
+  (let* ((result (android-avd--run-adb "devices"))
          (status (car result))
          emulators)
     (when (zerop status)
-      (dolist (line (split-string (cdr result) "\n" t))
+      (dolist (line (split-string (android-avd--clean-output (cdr result)) "\n" t))
         (when (string-match "^\\(emulator-[0-9]+\\)[ \t]+device$" line)
           (push (match-string 1 line) emulators))))
     (nreverse emulators)))
@@ -192,7 +322,7 @@
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (insert output))
+        (insert (android-avd--clean-output output)))
       (special-mode))
     (pop-to-buffer buffer)))
 
@@ -220,42 +350,53 @@
 
 (defun android-avd--sdk-install-command (package)
   "Return a command list that installs system image PACKAGE."
-  (if-let* ((android-cli (ignore-errors (android-tool-path "android"))))
-      (list android-cli "sdk" "install"
-            (android-avd--android-cli-system-image-package package))
+  (if (android-avd--use-cli-p)
+      (android-avd--cli-command
+       "sdk" "install"
+       (android-avd--android-cli-system-image-package package))
     (list (android-tool-path "sdkmanager") package)))
+
+(defun android-avd--cli-create-command (&optional profile)
+  "Return an Android CLI command list to create an AVD for PROFILE."
+  (apply #'android-avd--cli-command
+         (append '("emulator" "create")
+                 (and profile
+                      (not (string-empty-p profile))
+                      (list profile)))))
+
+(defun android-avd--start-command (avd &optional args)
+  "Return a command list to start AVD with optional transient ARGS."
+  (if (android-avd--use-cli-p)
+      (let ((flags (seq-filter
+                    (lambda (arg)
+                      (member arg '("--cold" "--headless")))
+                    args)))
+        (apply #'android-avd--cli-command
+               (append '("emulator" "start") flags (list avd))))
+    (list (android-tool-path "emulator") "-avd" avd)))
 
 (defun android-avd--start-system-image-install (package callback)
   "Install system image PACKAGE asynchronously, then call CALLBACK."
-  (let* ((command (android-avd--sdk-install-command package))
-         (buffer (get-buffer-create "*android-system-image-install*"))
-         (process-name
-          (format "android-system-image-%s" (substring (md5 package) 0 8))))
-    (when-let* ((existing (get-buffer-process buffer)))
-      (user-error "A system image installation is already running"))
-    (with-current-buffer buffer
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert "$ " (mapconcat #'shell-quote-argument command " ") "\n\n"))
-      (comint-mode))
-    (apply #'make-comint-in-buffer
-           process-name buffer (car command) nil (cdr command))
-    (let ((process (get-buffer-process buffer)))
-      (set-process-query-on-exit-flag process nil)
-      (set-process-sentinel
-       process
-       (lambda (proc _event)
-         (when (memq (process-status proc) '(exit signal))
-           (if (zerop (process-exit-status proc))
-               (progn
-                 (message "Installed Android system image %s" package)
-                 (when callback
-                   (funcall callback)))
-             (pop-to-buffer (process-buffer proc))
-             (message "Failed to install Android system image %s"
-                      package)))))
-      (display-buffer buffer)
-      process)))
+  (android-avd--start-comint-command
+   (android-avd--sdk-install-command package)
+   "*android-system-image-install*"
+   (format "android-system-image-%s" (substring (md5 package) 0 8))
+   (format "Installed Android system image %s" package)
+   (format "Failed to install Android system image %s" package)
+   callback))
+
+(defun android-avd--start-cli-create (&optional profile callback)
+  "Create an AVD for PROFILE asynchronously via Android CLI, then call CALLBACK."
+  (let ((label (if (and profile (not (string-empty-p profile)))
+                   profile
+                 "default")))
+    (android-avd--start-comint-command
+     (android-avd--cli-create-command profile)
+     "*android-avd-create*"
+     "android-avd-create"
+     (format "Created Android Virtual Device (%s)" label)
+     (format "Failed to create Android Virtual Device (%s)" label)
+     callback)))
 
 (defun android-avd--confirm-system-image-install (package callback)
   "Confirm installation of system image PACKAGE, then call CALLBACK."
@@ -303,55 +444,100 @@ Interactively, prompt for an image that is not installed."
       (error "Unable to create AVD %s:\n%s" name output))))
 
 ;;;###autoload
-(defun android-avd-start ()
-  "Launch an Android emulator."
-  (interactive)
-  (let ((avd (or (and (not (string-blank-p android-mode-avd))
-                      android-mode-avd)
-                 (android-avd--read-name))))
+(defun android-avd-select-backend (backend)
+  "Switch `android-avd-backend' to BACKEND."
+  (interactive
+   (list (intern
+          (completing-read
+           (format "AVD backend (current %s): " android-avd-backend)
+           '("auto" "android-cli" "avdmanager")
+           nil t))))
+  (unless (memq backend '(auto android-cli avdmanager))
+    (user-error "Unsupported AVD backend: %s" backend))
+  (setq android-avd-backend backend)
+  (message "Android AVD backend set to %s (active: %s)"
+           android-avd-backend (android-avd--effective-backend)))
+
+;;;###autoload
+(defun android-avd-start (&optional args)
+  "Launch an Android emulator with optional ARGS."
+  (interactive
+   (list (when (eq transient-current-command 'android-avd)
+           (transient-args 'android-avd))))
+  (let* ((avd (or (and (not (string-blank-p android-mode-avd))
+                       android-mode-avd)
+                  (android-avd--read-name)))
+         (command (android-avd--start-command avd args)))
     (android--log "starting emulator %s" avd)
-    (unless (android-avd--start-exclusive-command
-             (format "*android-emulator-%s*" avd)
-             (android-tool-path "emulator")
-             "-avd" avd)
+    (unless (apply #'android-avd--start-exclusive-command
+                   (format "*android-emulator-%s*" avd)
+                   (car command)
+                   (cdr command))
       (android--log "emulator for %s is already running or being started" avd))))
 
 (defun android-avd-list ()
   "List configured Android Virtual Devices in a help buffer."
   (interactive)
-  (let* ((result (android-avd--run-tool "avdmanager" "list" "avd"))
-         (status (car result)))
+  (let* ((use-cli (android-avd--use-cli-p))
+         (result (if use-cli
+                     (android-avd--run-cli "emulator" "list" "--long")
+                   (android-avd--run-tool "avdmanager" "list" "avd")))
+         (status (car result))
+         (output (android-avd--clean-output (cdr result))))
     (if (zerop status)
-        (android-avd--display-output "*android-avds*" (cdr result))
-      (error "Unable to list Android Virtual Devices:\n%s" (cdr result)))))
+        (android-avd--display-output
+         "*android-avds*"
+         (if (string-blank-p output)
+             "No Android Virtual Devices found.\n"
+           output))
+      (error "Unable to list Android Virtual Devices:\n%s" output))))
 
 (defun android-avd-create ()
   "Create an Android Virtual Device, downloading its system image if needed."
   (interactive)
-  (let ((name (read-string "New AVD name: ")))
-    (when (string-empty-p name)
-      (user-error "AVD name cannot be empty"))
-    (let* ((image (android-avd--read-system-image))
-           (package (car image))
-           (installed (cdr image))
-           (devices (android-avd--device-profiles))
-           (device (and devices
-                        (completing-read "Device profile (optional): "
-                                         devices nil nil))))
-      (if installed
-          (android-avd--create-device name package device)
-        (android-avd--confirm-system-image-install
-         package
-         (lambda ()
-           (android-avd--create-device name package device)))))))
+  (if (android-avd--use-cli-p)
+      (let* ((profiles (android-avd--cli-device-profiles))
+             (default (if (member "medium_phone" profiles)
+                          "medium_phone"
+                        (car profiles)))
+             (profile
+              (completing-read
+               (if default
+                   (format "Device profile (default %s): " default)
+                 "Device profile (optional): ")
+               profiles nil (and profiles t) nil nil default)))
+        (android-avd--start-cli-create profile))
+    (let ((name (read-string "New AVD name: ")))
+      (when (string-empty-p name)
+        (user-error "AVD name cannot be empty"))
+      (let* ((image (android-avd--read-system-image))
+             (package (car image))
+             (installed (cdr image))
+             (devices (android-avd--device-profiles))
+             (device (and devices
+                          (completing-read "Device profile (optional): "
+                                           devices nil nil))))
+        (if installed
+            (android-avd--create-device name package device)
+          (android-avd--confirm-system-image-install
+           package
+           (lambda ()
+             (android-avd--create-device name package device))))))))
 
-(defun android-avd-delete ()
-  "Delete an Android Virtual Device."
-  (interactive)
+(defun android-avd-delete (&optional force)
+  "Delete an Android Virtual Device.
+With prefix argument FORCE, pass `--force' when using `android-cli'."
+  (interactive "P")
   (let ((name (android-avd--read-name "Delete Android Virtual Device: ")))
     (when (yes-or-no-p (format "Delete AVD %s? " name))
-      (let* ((result (android-avd--run-tool
-                      "avdmanager" "delete" "avd" "--name" name))
+      (let* ((result
+              (if (android-avd--use-cli-p)
+                  (apply #'android-avd--run-cli
+                         (append '("emulator" "remove")
+                                 (and force '("--force"))
+                                 (list name)))
+                (android-avd--run-tool
+                 "avdmanager" "delete" "avd" "--name" name)))
              (status (car result)))
         (if (zerop status)
             (message "Deleted AVD %s" name)
@@ -361,7 +547,9 @@ Interactively, prompt for an image that is not installed."
   "Stop a running Android emulator."
   (interactive)
   (let* ((emulator (android-avd--read-running-emulator))
-         (result (android-avd--run-tool "adb" "-s" emulator "emu" "kill"))
+         (result (if (android-avd--use-cli-p)
+                     (android-avd--run-cli "emulator" "stop" emulator)
+                   (android-avd--run-adb "-s" emulator "emu" "kill")))
          (status (car result)))
     (if (zerop status)
         (message "Stopped Android emulator %s" emulator)
@@ -380,9 +568,21 @@ Interactively, prompt for an image that is not installed."
                "-avd" avd "-wipe-data")
         (android--log "emulator for %s is already running or being started" avd)))))
 
+(defun android-avd--backend-description ()
+  "Return a Transient label describing the configured and active AVD backend."
+  (format "Backend (%s -> %s)"
+          android-avd-backend
+          (android-avd--effective-backend)))
+
 ;;;###autoload (autoload 'android-avd "android-mode-avd" nil t)
 (transient-define-prefix android-avd ()
   "Create and manage Android Virtual Devices."
+  ["Options"
+   ("-c" "Cold boot (android-cli)" "--cold")
+   ("-H" "Headless (android-cli)" "--headless")
+   ("b" android-avd-select-backend
+    :description android-avd--backend-description
+    :transient t)]
   ["AVD"
    ("l" "List AVDs" android-avd-list)
    ("c" "Create AVD" android-avd-create)

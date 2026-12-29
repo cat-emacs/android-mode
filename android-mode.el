@@ -485,6 +485,8 @@ With prefix argument PROMPT, select module and variant again."
   "Launch an Android emulator." t)
 (autoload 'android-avd-install-system-image "android-mode-avd"
   "Download and install an Android system image." t)
+(autoload 'android-avd-select-backend "android-mode-avd"
+  "Switch `android-avd-backend' to BACKEND." t)
 (autoload 'android-avd "android-mode-avd"
   "Create and manage Android Virtual Devices." t)
 (autoload 'scrcpy-start "scrcpy"

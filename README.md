@@ -52,6 +52,7 @@ From a local checkout:
 - `M-x android-start-app`
 - `M-x android-avd-start`
 - `M-x android-avd-install-system-image`
+- `M-x android-avd-select-backend`
 - `M-x android-avd`
 - `M-x scrcpy`
 - `M-x scrcpy-start`
@@ -60,16 +61,29 @@ From a local checkout:
 
 `android-avd` opens a Transient menu with actions for listing, creating,
 deleting, starting, stopping, and wiping data for Android Virtual Devices. It
-can also download system images that are not installed. The create command
-lists both installed and downloadable images; selecting a downloadable image
-installs it asynchronously before creating the AVD. Installation output is
-shown in `*android-system-image-install*`.
+also exposes `--cold` and `--headless` start flags and a `b` toggle to switch
+between AVD backends (`auto`, `android-cli`, and `avdmanager`).
 
-System image management prefers the current `android sdk` command and falls
-back to `sdkmanager`. Device profiles are discovered with `avdmanager`. The
-Android command-line tools can be installed under either
-`cmdline-tools/latest/bin` or a versioned `cmdline-tools/<version>/bin`
-directory.
+By default (`android-avd-backend` set to `auto`), AVD and system image
+management prefer the `android` CLI (`android-cli`, resolved from `exec-path`
+via `android-avd-cli-program` or the SDK `cmdline-tools` path) and fall back
+to `avdmanager`, `sdkmanager`, and `emulator`. Under `android-cli`:
+
+- listing AVDs uses `android emulator list` / `android emulator list --long`;
+- creating an AVD queries `android emulator create --list-profiles` and runs
+  `android emulator create` asynchronously in `*android-avd-create*`;
+- deleting, starting, and stopping use `android emulator remove`, `start`, and
+  `stop`;
+- system image discovery and installation use `android sdk list` and
+  `android sdk install` in `*android-system-image-install*`;
+- wiping data still invokes `emulator -wipe-data` directly.
+
+Under `avdmanager`, creating an AVD lists both installed and downloadable
+system images, installs a missing image asynchronously in
+`*android-system-image-install*`, discovers device profiles with `avdmanager`,
+and runs `avdmanager create avd`. The Android command-line tools can be
+installed under either `cmdline-tools/latest/bin` or a versioned
+`cmdline-tools/<version>/bin` directory.
 
 AVD support lives in `android-mode-avd.el` and is loaded on demand, while
 `android-mode.el` remains focused on project, Gradle, application, and device
@@ -142,7 +156,9 @@ relying on `android-mode` internals.
 
 ```elisp
 (setq android-project-cache-directory (expand-file-name "android/" user-emacs-directory)
-      android-mode-sdk-dir "/path/to/android-sdk")
+      android-mode-sdk-dir "/path/to/android-sdk"
+      android-avd-backend 'auto
+      android-avd-cli-program "android")
 ```
 
 `ANDROID_HOME` and a project `local.properties` `sdk.dir` value take precedence
